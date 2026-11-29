@@ -26,8 +26,8 @@ full <- read_csv("../../data/full_data.csv") |>
 ```
 
 ```{r model_formula}
-svy_formula <- SLD012 ~ RIDAGEYR + RIDRETH3 + INDFMPIR +
-  BMXBMI + PAQ670 + DUQ220U * ALQ130
+svy_formula <- SLD012 ~ RIDAGEYR + RIDRETH3 + DMDEDUC2 + INDFMPIR +
+  BMXBMI + PAQ670 + PAD680 + DUQ220U * ALQ130 + DUQ220U:DUQ219 
 
 analysis_vars <- all.vars(svy_formula)
 ```

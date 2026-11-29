@@ -168,6 +168,14 @@ mental = nhanes("DLQ_J") |>
 dataset = inner_join(dataset, mental, by = "SEQN")
 rm(mental)
 
+weight = nhanes("BMX_J") |>
+  select(
+    SEQN,
+    BMXBMI
+  )
+dataset = inner_join(dataset, weight, by = "SEQN")
+rm(weight)
+
 #Summarize Missing Data
 if (!require("naniar", quietly = TRUE)) {
   install.packages("naniar")
