@@ -70,6 +70,12 @@ summary(svy_mod)
 
 # model summary using survey design degrees of freedom
 summary(svy_mod, df.resid = degf(analytic_design))
+
+# Manually calculating R^2
+pred_var <- as.numeric(svyvar(~fitted(svy_mod), design = analytic_design))
+tot_var  <- as.numeric(svyvar(model.frame(svy_mod)[1], design = analytic_design))
+r2 <- pred_var / tot_var
+r2
 ```
 
 # Residual Diagnostics
@@ -566,3 +572,23 @@ The quadratic BMI term was not statistically significant using either the residu
 - **Influential observations:** Leverage, Cook's distance, and DFBETAS identified several potentially influential observations. Following their joint exclusion, all coefficient estimates changed by less than   one original survey-based standard error.
 
 **Recommendation:** Retain the existing linear functional forms and the full analytical sample. The diagnostic findings provide insufficient justification for transformations, additional quadratic terms, or observation removal.
+
+
+
+## Notes on Model Diagnostics
+
+I think the diagnostics show that none of our assumptions are so broken that we
+can't perform some form of inference. Our Q-Q plot has very heavy tails mainly 
+showing that our predictions from the model are bad. Manually calculating the 
+unadjusted R^2 we can see that we are only explaing 3% of variance. This is fine
+because our research question was one about inference and not prediction. We cared
+about seeing if there was any relationship and what we found is that there are some
+significant associations with sleep but they explain very little of the variation
+in sleep.
+
+The one thing we definitely want to make a note of when making the presentation is
+why we were limited in our model design, the reduction in residual degrees of freedom
+due to survey model design calculating the residual degrees of freedom using the
+primary sampling units - the strata. Not being experts in survey design we decided
+to stick with this conservative calculation of degrees of freedom automated by the
+survey() package.
