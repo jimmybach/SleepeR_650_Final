@@ -1,0 +1,568 @@
+---
+title: "Model Diagnostics and Sensitivity Analysis"
+author: "Niko Klekas"
+output: 
+  html_document:
+    toc: true
+    toc_float: true 
+    toc_depth: 2 
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r libraries, message=FALSE}
+library(tidyverse)
+library(survey)
+library(srvyr)
+```
+
+# Data and Model Specification
+
+```{r load_data}
+full <- read_csv("../../data/full_data.csv") |>
+  mutate(across(where(is.character), as.factor))
+```
+
+```{r model_formula}
+svy_formula <- SLD012 ~ RIDAGEYR + RIDRETH3 + INDFMPIR +
+  BMXBMI + PAQ670 + DUQ220U * ALQ130
+
+analysis_vars <- all.vars(svy_formula)
+```
+
+# Survey Design
+
+```{r survey_design}
+# identify observations eligible for analysis
+full_flagged <- full |>
+  mutate(
+    in_age_range = RIDAGEYR >= 20 & RIDAGEYR <= 59,
+    complete = if_all(all_of(analysis_vars), ~ !is.na(.x)),
+    in_analysis = in_age_range & complete & WTMEC2YR > 0
+  )
+
+# construct the full NHANES survey design
+full_design <- full_flagged |>
+  as_survey_design(
+    ids = SDMVPSU,
+    strata = SDMVSTRA,
+    weights = WTMEC2YR,
+    nest = TRUE
+  )
+
+# restrict the survey design to the analytical sample
+analytic_design <- full_design |>
+  srvyr::filter(in_analysis)
+```
+
+## Initial Model Fit
+
+```{r initial_model}
+svy_mod <- svyglm(
+  svy_formula,
+  design = analytic_design
+)
+
+# model summary using default residual degrees of freedom
+summary(svy_mod)
+
+# model summary using survey design degrees of freedom
+summary(svy_mod, df.resid = degf(analytic_design))
+```
+
+# Residual Diagnostics
+
+```{r diagnostic_setup}
+analysis_data <- analytic_design$variables
+
+diagnostics <- analysis_data |>
+  mutate(
+    fitted = fitted(svy_mod),
+    residual = residuals(svy_mod, type = "response"),
+    weight = WTMEC2YR
+  )
+```
+
+## Residuals vs. Fitted Values
+
+```{r residuals_vs_fitted}
+ggplot(diagnostics, aes(x = fitted, y = residual)) +
+  geom_point(alpha = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(
+    aes(weight = weight),
+    method = "loess",
+    se = FALSE
+  ) +
+  labs(
+    title = "Residuals vs. Fitted Values",
+    x = "Fitted Values",
+    y = "Residuals"
+  ) +
+  theme_minimal()
+```
+
+The weighted LOESS curve remains approximately horizontal at zero, with minor upward curvature at higher fitted values. No pronounced funnel-shaped pattern is evident, suggesting no substantial heteroscedasticity. The diagonal bands reflect the discrete increments in which sleep duration was recorded.
+
+## Normal Q-Q Plot
+
+```{r normal_qq}
+ggplot(diagnostics, aes(sample = residual)) +
+  stat_qq(alpha = 0.4) +
+  stat_qq_line(color = "red") +
+  labs(
+    title = "Normal Q-Q Plot",
+    x = "Theoretical Quantiles",
+    y = "Sample Quantiles"
+  ) +
+  theme_minimal()
+```
+
+The unweighted Q-Q plot indicates approximately symmetric, heavy-tailed residuals, with departures from normality primarily in the tails. Exact residual normality is not required for design-based variance estimation.
+
+## Residuals vs. Numerical Predictors
+
+```{r residuals_vs_predictors}
+diagnostics |>
+  pivot_longer(
+    cols = c(RIDAGEYR, INDFMPIR, BMXBMI, PAQ670, ALQ130),
+    names_to = "predictor",
+    values_to = "value"
+  ) |>
+  ggplot(aes(x = value, y = residual)) +
+  geom_point(alpha = 0.2) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(
+    aes(weight = weight),
+    method = "loess",
+    se = FALSE
+  ) +
+  facet_wrap(~ predictor, scales = "free_x") +
+  labs(
+    title = "Residuals vs. Numerical Predictors",
+    x = "Predictor Value",
+    y = "Residuals"
+  ) +
+  theme_minimal()
+```
+
+The weighted LOESS curves generally support the existing linear functional forms. Minor curvature is observed for age and the income-to-poverty ratio, while BMI exhibits a more pronounced downward trend at higher values, where observations are sparse.
+
+# Partial Regression
+
+```{r partial_regression}
+# numerical predictors without interaction terms
+predictors <- c("RIDAGEYR", "INDFMPIR", "BMXBMI", "PAQ670")
+
+model_terms <- attr(terms(svy_formula), "term.labels")
+
+partial_data <- lapply(predictors, function(x) {
+
+  other_terms <- setdiff(model_terms, x)
+
+  # regress response on remaining predictors
+  mod_y <- svyglm(
+    reformulate(other_terms, response = "SLD012"),
+    design = analytic_design
+  )
+
+  # regress selected predictor on remaining predictors
+  mod_x <- svyglm(
+    reformulate(other_terms, response = x),
+    design = analytic_design
+  )
+
+  tibble(
+    predictor = x,
+    residual_x = residuals(mod_x, type = "response"),
+    residual_y = residuals(mod_y, type = "response"),
+    weight = analysis_data$WTMEC2YR
+  )
+}) |>
+  bind_rows()
+
+# partial regression plots 
+ggplot(partial_data, aes(x = residual_x, y = residual_y)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(
+    aes(weight = weight),
+    method = "lm",
+    se = FALSE,
+    color = "red",
+    linetype = "dashed"
+  ) +
+  geom_smooth(
+    aes(weight = weight),
+    method = "loess",
+    se = FALSE,
+    color = "blue"
+  ) +
+  facet_wrap(~ predictor, scales = "free_x") +
+  labs(
+    title = "Partial Regression Plots",
+    x = "Predictor Residuals",
+    y = "Sleep Duration Residuals"
+  ) +
+  theme_minimal()
+```
+
+The weighted LOESS curves closely follow the linear fits for physical activity and the income-to-poverty ratio. Age exhibits mild curvature, while BMI exhibits a more pronounced inverted U-shaped pattern, consistent with the residual diagnostics.
+
+# Alcohol Consumption by Marijuana Use Status
+
+```{r residuals_by_marijuana_use}
+ggplot(diagnostics, aes(x = ALQ130, y = residual)) +
+  geom_point(alpha = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(
+    aes(weight = weight),
+    method = "loess",
+    method.args = list(degree = 1),
+    span = 0.9,
+    se = FALSE,
+    color = "blue"
+  ) +
+  facet_wrap(~ DUQ220U) +
+  labs(
+    title = "Residuals vs. Alcohol Consumption by Marijuana Use",
+    x = "Average Number of Alcoholic Drinks",
+    y = "Residuals"
+  ) +
+  theme_minimal()
+```
+
+Both marijuana use groups exhibit approximately horizontal weighted LOESS curves centered around zero, supporting the linear specification of alcohol consumption within each group. Observations are relatively sparse at higher levels of alcohol consumption.
+
+---
+
+# Influence Diagnostics
+
+An auxiliary weighted linear regression was fitted to obtain conventional observation-level influence measures. These measures serve as descriptive screening criteria because they do not fully account for the complex survey design.
+
+```{r influence_setup}
+mod_weighted <- lm(
+  svy_formula,
+  data = analysis_data,
+  weights = WTMEC2YR
+)
+
+# verify agreement with survey-weighted coefficient estimates
+stopifnot(isTRUE(all.equal(coef(mod_weighted), coef(svy_mod))))
+
+n <- nobs(mod_weighted)
+p <- mod_weighted$rank
+
+# diagnostic screening thresholds
+leverage_cutoff <- 2 * p / n
+cooks_cutoff <- 4 / n
+studentized_cutoff <- 2.5
+dfbetas_cutoff <- 2 / sqrt(n)
+
+influence_data <- diagnostics |>
+  mutate(
+    observation = seq_len(n),
+    leverage = hatvalues(mod_weighted),
+    cooks_d = cooks.distance(mod_weighted),
+    studentized_residual = rstudent(mod_weighted)
+  )
+```
+
+## Leverage
+
+```{r leverage}
+ggplot(influence_data, aes(x = observation, y = leverage)) +
+  geom_point(alpha = 0.4) +
+  geom_hline(
+    yintercept = leverage_cutoff,
+    color = "red",
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Leverage by Observation",
+    x = "Observation",
+    y = "Leverage"
+  ) +
+  theme_minimal()
+
+# 10 observations with the highest leverage
+influence_data |>
+  arrange(desc(leverage)) |>
+  dplyr::select(
+    SEQN, leverage, SLD012, BMXBMI,
+    RIDAGEYR, ALQ130, DUQ220U, weight
+  ) |>
+  head(10)
+```
+
+Most observations fall below the conventional leverage threshold of 2p/n = 0.0102, with a maximum leverage of 0.0794. Elevated leverage is associated primarily with high alcohol consumption, recent marijuana use, and large survey weights. Extreme BMI values are absent among the ten highest-leverage observations.
+
+## Cook's Distance
+
+```{r cooks_distance}
+ggplot(influence_data, aes(x = observation, y = cooks_d)) +
+  geom_point(alpha = 0.4) +
+  geom_hline(
+    yintercept = cooks_cutoff,
+    color = "red",
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Cook's Distance by Observation",
+    x = "Observation",
+    y = "Cook's Distance"
+  ) +
+  theme_minimal()
+
+# 10 observations with the largest Cook's distances
+influence_data |>
+  arrange(desc(cooks_d)) |>
+  dplyr::select(
+    SEQN, cooks_d, leverage, residual,
+    SLD012, BMXBMI, ALQ130, DUQ220U, weight
+  ) |>
+  head(10)
+```
+
+Several observations exceed the conventional Cook's distance threshold of 4/n = 0.00156, with a maximum value of 0.0792. Large residuals and survey weights appear to contribute substantially to influence. Only one of the ten most influential observations is among the ten highest-leverage observations, and none exhibit extreme BMI values.
+
+## Residuals vs. Leverage
+
+```{r residuals_vs_leverage}
+ggplot(influence_data, aes(x = leverage, y = studentized_residual)) +
+  geom_point(alpha = 0.3) +
+  geom_vline(
+    xintercept = leverage_cutoff,
+    color = "red",
+    linetype = "dashed"
+  ) +
+  geom_hline(
+    yintercept = c(-studentized_cutoff, studentized_cutoff),
+    color = "red",
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Studentized Residuals vs. Leverage",
+    x = "Leverage",
+    y = "Externally Studentized Residuals"
+  ) +
+  theme_minimal()
+```
+
+Most observations exhibit low leverage and small absolute studentized residuals. Several observations exhibit both elevated leverage and large absolute residuals, although the highest-leverage observations generally have relatively small residuals.
+
+## DFBETAS
+
+```{r dfbetas}
+dfb <- dfbetas(mod_weighted)
+
+# coefficients of interest
+target_terms <- c(
+  "BMXBMI",
+  "ALQ130",
+  "DUQ220UPast Month",
+  "DUQ220UPast Month:ALQ130"
+)
+
+dfbetas_data <- as_tibble(dfb[, target_terms, drop = FALSE]) |>
+  mutate(observation = seq_len(n)) |>
+  pivot_longer(
+    cols = -observation,
+    names_to = "coefficient",
+    values_to = "dfbetas"
+  )
+
+ggplot(dfbetas_data, aes(x = observation, y = dfbetas)) +
+  geom_point(alpha = 0.3) +
+  geom_hline(
+    yintercept = c(-dfbetas_cutoff, dfbetas_cutoff),
+    color = "red",
+    linetype = "dashed"
+  ) +
+  facet_wrap(~ coefficient) +
+  labs(
+    title = "DFBETAS for Selected Coefficients",
+    x = "Observation",
+    y = "DFBETAS"
+  ) +
+  theme_minimal()
+```
+
+Most observations have limited influence on individual regression coefficients. Several exceed the conventional screening threshold of 0.0395. BMI exhibits the largest absolute DFBETAS of approximately 0.70, while the marijuana, alcohol, and interaction coefficients exhibit maximum absolute values of approximately 0.30–0.35.
+
+---
+
+# Sensitivity Analysis
+
+```{r identify_influential}
+# 4 observations with the largest Cook's distances
+top_cooks <- influence_data |>
+  slice_max(cooks_d, n = 4, with_ties = FALSE) |>
+  pull(SEQN)
+
+# most influential observation for each selected coefficient
+top_dfb <- influence_data$SEQN[
+  apply(abs(dfb[, target_terms, drop = FALSE]), 2, which.max)
+]
+
+# combine unique participant IDs
+exclude_ids <- unique(c(top_cooks, top_dfb))
+
+top_cooks
+top_dfb
+exclude_ids
+```
+
+## Sensitivity Models
+
+```{r sensitivity_models}
+# exclude the observation with the largest Cook's distance
+mod_sens1 <- svyglm(
+  svy_formula,
+  design = srvyr::filter(
+    analytic_design, SEQN != top_cooks[1]
+  )
+)
+
+# exclude the observation with the second-largest Cook's distance
+mod_sens2 <- svyglm(
+  svy_formula,
+  design = srvyr::filter(
+    analytic_design, SEQN != top_cooks[2]
+  )
+)
+
+# exclude all selected influential observations
+mod_sens_all <- svyglm(
+  svy_formula,
+  design = srvyr::filter(
+    analytic_design, !SEQN %in% exclude_ids
+  )
+)
+```
+
+## Comparison of Coefficient Estimates
+
+```{r sensitivity_coefficients}
+coef_names <- names(coef(svy_mod))
+
+sensitivity_results <- tibble(
+  coefficient = coef_names,
+  original = coef(svy_mod)[coef_names],
+  exclude_first = coef(mod_sens1)[coef_names],
+  exclude_second = coef(mod_sens2)[coef_names],
+  exclude_all = coef(mod_sens_all)[coef_names]
+) |>
+  mutate(change = exclude_all - original)
+
+sensitivity_results |>
+  mutate(across(where(is.numeric), ~ round(.x, 4))) |>
+  print(n = Inf)
+```
+
+## Comparison of Standard Errors
+
+```{r sensitivity_standard_errors}
+sensitivity_se <- tibble(
+  coefficient = coef_names,
+  original_SE = sqrt(diag(vcov(svy_mod)))[coef_names],
+  exclude_all_SE = sqrt(diag(vcov(mod_sens_all)))[coef_names]
+) |>
+  mutate(change_SE = exclude_all_SE - original_SE)
+
+sensitivity_se |>
+  mutate(across(where(is.numeric), ~ round(.x, 4))) |>
+  print(n = Inf)
+```
+
+## Standardized Changes in Coefficient Estimates
+
+```{r sensitivity_plot}
+sensitivity_results |>
+  left_join(sensitivity_se, by = "coefficient") |>
+  mutate(standardized_change = change / original_SE) |>
+  ggplot(
+    aes(
+      x = standardized_change,
+      y = reorder(coefficient, standardized_change)
+    )
+  ) +
+  geom_point(size = 2) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(
+    title = "Sensitivity of Regression Coefficients",
+    x = "Change in Estimate / Original Standard Error",
+    y = NULL
+  ) +
+  theme_minimal()
+```
+
+All coefficient estimates changed by less than one original survey-based standard error following the joint exclusion of selected influential observations. BMI and alcohol consumption exhibited the greatest sensitivity, while standard errors decreased noticeably for BMI and marijuana use. The substantive conclusions remained similar, supporting retention of the full analytical sample.
+
+---
+
+# Evaluating Quadratic Forms
+
+## Age
+
+```{r quadratic_age}
+# model with quadratic age term
+mod_age_quad <- update(
+  svy_mod, . ~ . + I(RIDAGEYR^2)
+)
+
+summary(mod_age_quad)
+
+# Wald test using residual degrees of freedom
+survey::regTermTest(
+  mod_age_quad, ~ I(RIDAGEYR^2)
+)
+
+# Wald test using survey design degrees of freedom
+survey::regTermTest(
+  mod_age_quad, ~ I(RIDAGEYR^2),
+  df = degf(analytic_design)
+)
+```
+
+The quadratic age term was not statistically significant using either the residual (p = 0.206) or survey design (p = 0.084) degrees of freedom. Given the mild curvature, marginal improvement in dispersion, and limited residual degrees of freedom, the linear specification for age was retained.
+
+## BMI
+
+```{r quadratic_bmi}
+# model with quadratic BMI term
+mod_bmi_quad <- update(
+  svy_mod, . ~ . + I(BMXBMI^2)
+)
+
+summary(mod_bmi_quad)
+
+# Wald test using residual degrees of freedom
+survey::regTermTest(
+  mod_bmi_quad, ~ I(BMXBMI^2)
+)
+
+# Wald test using survey design degrees of freedom
+survey::regTermTest(
+  mod_bmi_quad, ~ I(BMXBMI^2),
+  df = degf(analytic_design)
+)
+```
+
+The quadratic BMI term was not statistically significant using either the residual (p = 0.942) or survey design (p = 0.936) degrees of freedom. Estimated dispersion and coefficients of interest remained virtually unchanged. The linear specification for BMI was retained.
+
+# Summary of Model Diagnostics and Recommendations
+
+- **Linearity:** Residual and partial regression plots generally support the existing linear specifications. Survey-adjusted Wald tests using the default residual degrees of freedom provided insufficient
+  evidence for quadratic terms for age (p = 0.206) or BMI (p = 0.942). The linear specification for alcohol consumption was supported within both marijuana use groups.
+
+- **Independence:** Dependence arising from the NHANES sampling design is accommodated through design-based variance estimation incorporating clustering and stratification.
+
+- **Normality:** The Q-Q plot indicates approximately symmetric, heavy-tailed residuals. Exact residual normality is not required for design-based variance estimation.
+
+- **Equal variance:** No substantial heteroscedasticity was evident in the residuals-versus-fitted plot. Design-based variance estimation does not require constant residual variance.
+
+- **Influential observations:** Leverage, Cook's distance, and DFBETAS identified several potentially influential observations. Following their joint exclusion, all coefficient estimates changed by less than   one original survey-based standard error.
+
+**Recommendation:** Retain the existing linear functional forms and the full analytical sample. The diagnostic findings provide insufficient justification for transformations, additional quadratic terms, or observation removal.
